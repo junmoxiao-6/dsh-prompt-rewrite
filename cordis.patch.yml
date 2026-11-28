@@ -1,0 +1,7 @@
+# Bundle layer for dsh-prompt-rewrite.
+# The Host half is an empty shell: the whole feature lives in the Client bundle
+# (`client.js`), which replaces the durable "user" Chat node renderer and adds
+# an edit action. Keep this row so the package is composable and can be toggled.
+- insert:
+    - id: prompt-rewrite
+      name: 'dsh-prompt-rewrite'

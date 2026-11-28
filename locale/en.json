@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Instruction rewrite",
+    "description": "Edit an instruction you already sent, then rerun it in a new branch of the conversation."
+  }
+}

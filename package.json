@@ -1,0 +1,58 @@
+{
+  "name": "dsh-prompt-rewrite",
+  "version": "0.2.0",
+  "description": "Edit sent instructions in DeepSeek Harness, rerun the task in place, and restore previous versions. 在 DeepSeek Harness 里改写已发送指令、原地重开任务，并可还原历史版本。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "prompt",
+    "rewind",
+    "restore",
+    "edit-message"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junmoxiao-6/dsh-prompt-rewrite.git"
+  },
+  "homepage": "https://github.com/junmoxiao-6/dsh-prompt-rewrite#readme",
+  "bugs": {
+    "url": "https://github.com/junmoxiao-6/dsh-prompt-rewrite/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "junmoxiao-6"
+}
