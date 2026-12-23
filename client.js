@@ -1,44 +1,22 @@
 /**
- * dsh-prompt-rewrite — browser half.
+ * dsh-prompt-rewrite — browser half (DSH 0.3.0-rc.4).
  *
- * ## What it does
+ * Adds a pencil action to every durable user message through the official
+ * `conversation.chat.user-actions` list slot. Clicking it opens an editor
+ * modal pre-filled with the literal sent text:
  *
- * Every durable *user* message in the conversation gets a small action strip
- * (time · copy · edit). The edit action replaces the bubble with an inline
- * editor seeded with the literal text that was sent. Saving:
+ *   - text is editable immediately; nothing is scanned on open;
+ *   - in the background a Turn Rewind checkpoint preview is requested, so when
+ *     a pre-turn file snapshot exists the modal offers "restore project files
+ *     too" (enabled by default when files actually differ);
+ *   - saving forks the Session at the prefix before the edited message, sends
+ *     the rewritten prompt, opens the replacement and archives the old copy.
  *
- *   1. forks the Session at the event *before* that message (`atSeq = seq - 1`),
- *      so the replacement inherits every earlier turn but not this instruction;
- *   2. submits the rewritten text through the Session-scoped `conversation`
- *      service (the same path the composer uses: Host admission, delivery, a
- *      fresh Turn — i.e. the task really starts over from the edited prompt);
- *   3. gives the replacement the same title, opens it, and archives the replaced
- *      conversation, so the sidebar keeps one conversation without a branch.
- *
- * DSH session logs are append-only and expose no in-place rewrite, so a fork is
- * the only supported rewind; hiding the replaced copy is what makes it feel like
- * editing the same conversation. The archived copy stays recoverable.
- *
- * ## Why the node renderer is replaced
- *
- * Chat exposes no action seat on user rows (`conversation.chat.assistant-actions`
- * is assistant-only and `conversation.chat.user.before` is a source-decoration
- * chain that carries no message identity). The supported way to own one keyed
- * Chat node is to register the same key — `conversation.chat.node` key `user` —
- * and the node payload (`seq`, `time`, `content`, `source`) is exactly what the
- * editor needs. The shipped user content (text transforms, image attachments,
- * file cards, reference chips) is reused through the
- * `conversation.chat.user.content` Factory, so nothing about message rendering
- * is re-implemented here.
- *
- * ## When editing is refused
- *
- * - the Session's Turn is running (`useSession(...).running`) — the action stays
- *   read-only until it settles, matching "only edit while not executing";
- * - the message is the first event of the log (no prefix to fork from).
- *
- * Queued instructions that have not started yet are already editable in the
- * shipped Queue Dock above the composer; this plugin covers the sent transcript.
+ * File restore uses the Change Ledger engine of @anionex/dsh-turn-rewind
+ * (host routes `/turn-rewind`) when that plugin is installed. Without it (or
+ * for old turns without a checkpoint) editing & rerunning still works; only the
+ * optional file restore is skipped. Turn Rewind's own DOM "回退" trigger is
+ * hidden while this plugin is enabled so every message has one edit entry.
  *
  * @module dsh-prompt-rewrite/client
  */
@@ -51,6 +29,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const { useCallback, useEffect, useMemo, useRef, useState } = React;
+    const { createPortal } = require('react-dom');
 
     /** Locale namespace owned by this plugin. */
     const NS = 'promptRewrite';
@@ -65,7 +44,9 @@ window.__ModuleLoader__.load({
       edit: '改写这条指令',
       editRunning: '任务进行中，结束后才能改写',
       editFirst: '这是会话里的第一条消息，没有可回退的历史',
-      hint: '保存后会回退到这条消息之前、重新开始任务；旧版本自动归档，之后可在输入框上方一键「还原上一版」。',
+      dialogTitle: '改写这条指令',
+      dialogDesc: '修改后保存，会回退到这条消息之前并重新开始任务。',
+      hint: '保存后会从这条消息之前开一个新会话重新执行；旧对话会自动归档，输入框上方可一键「还原上一版」。',
       attachmentsHint: '原消息的附件不会带入新指令。',
       scopeKeep: '只会重跑这一条指令，它前面的对话与结果完整保留。',
       scopeReplace: '这条之后还有 {n} 条指令，会被一并替换。',
@@ -80,18 +61,31 @@ window.__ModuleLoader__.load({
       restoreBusy: '切换中…',
       restoreFailed: '还原失败：{message}',
       saving: '重启中…',
+      restoring: '正在恢复项目文件并重启…',
       empty: '指令不能为空',
       saveFailed: '改写失败：{message}',
+      saveFailedAfterRestore: '项目文件已恢复，但新指令没能发送：{message}',
+      fileSection: '项目文件',
+      fileChecking: '正在后台检查可恢复的项目文件…（不影响先改字）',
+      fileAvailable: '同时把项目文件恢复到这条消息之前（{n} 个文件）',
+      fileAvailableHint: '使用 Turn Rewind 变更账本；保存时先自动保存救援快照，恢复后再重跑新指令。',
+      fileNone: '这条消息发送前的项目文件与当前完全一致，无需恢复。',
+      fileUnavailable: '这条消息没有可用的文件检查点；保存时只改写指令并重跑。',
+      fileBlocked: '其他会话正在使用这个项目目录，暂时不能恢复文件；保存时只改写指令并重跑。',
+      fileFailed: '文件检查点不可用：{message}',
+      fileRestored: '项目文件已恢复。',
     };
 
     const EN = {
       copy: 'Copy',
       copied: 'Copied',
       edit: 'Edit this instruction',
-      editRunning: 'A task is running; edit once it finishes',
-      editFirst: 'This is the first message of the session; there is no history to rewind',
-      hint: 'Saving rewinds to before this message and restarts the task. The previous version is archived and can be restored from the bar above the composer.',
-      attachmentsHint: 'Attachments of the original message are not carried over.',
+      editRunning: 'The task is running; it can be edited after it settles',
+      editFirst: 'This is the first message in the session; there is no earlier history to fork from',
+      dialogTitle: 'Edit this instruction',
+      dialogDesc: 'Saving rewinds to before this message and starts the task again.',
+      hint: 'Saving starts a new conversation from before this message; the old one is archived and can be restored from the bar above the composer.',
+      attachmentsHint: 'Attachments from the original message are not carried into the new instruction.',
       scopeKeep: 'Only this instruction reruns; the earlier conversation and results are preserved.',
       scopeReplace: '{n} later instruction(s) will be replaced too.',
       scopeReplaceHint: 'The old version is archived and can be recovered.',
@@ -105,35 +99,48 @@ window.__ModuleLoader__.load({
       restoreBusy: 'Switching…',
       restoreFailed: 'Restore failed: {message}',
       saving: 'Restarting…',
+      restoring: 'Restoring project files and restarting…',
       empty: 'The instruction cannot be empty',
       saveFailed: 'Rewrite failed: {message}',
+      saveFailedAfterRestore: 'Project files were restored, but the new instruction could not be sent: {message}',
+      fileSection: 'Project files',
+      fileChecking: 'Checking recoverable project files in the background… (you can edit meanwhile)',
+      fileAvailable: 'Also restore project files to before this message ({n} files)',
+      fileAvailableHint: 'Uses the Turn Rewind change ledger; a rescue snapshot is saved before restoring, then the new instruction reruns.',
+      fileNone: 'Project files already match the state before this message; nothing to restore.',
+      fileUnavailable: 'No file checkpoint is available for this message; only the instruction will be rewritten and rerun.',
+      fileBlocked: 'Another conversation is using this project directory, so files cannot be restored right now; only the instruction will rerun.',
+      fileFailed: 'File checkpoint unavailable: {message}',
+      fileRestored: 'Project files restored.',
     };
 
     // ── Styles ────────────────────────────────────────────────────────────────
-    // Theme tokens only; the action strip mirrors the shipped user-row actions
-    // (28px hit boxes, tertiary label color, hover reveal) so the addition looks
-    // like a built-in control.
+    // Theme tokens only; the action button mirrors the shipped user-row actions
+    // (28px hit boxes, tertiary label color, hover reveal).
     const CSS = `
-      .dpr_row{flex-direction:column;align-items:flex-end;gap:6px;display:flex}
-      .dpr_actions{height:calc(28px + var(--dsh-content-font-delta,0px));align-items:center;gap:8px;display:flex;opacity:0;transition:opacity 80ms}
-      .dpr_row:hover .dpr_actions,.dpr_row:focus-within .dpr_actions{opacity:1}
-      @media (hover:none){.dpr_actions{opacity:1}}
-      .dpr_time{font-size:var(--dsh-content-font-size-secondary,13px);line-height:calc(24px + var(--dsh-content-font-delta,0px));color:var(--dsw-alias-label-tertiary);white-space:nowrap;padding-right:12px}
       .dpr_action{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));border-radius:var(--dsw-radius-sm);color:var(--dsw-alias-label-tertiary);cursor:pointer;background:0 0;border:none;justify-content:center;align-items:center;padding:6px;display:inline-flex}
       .dpr_action svg{width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}
       .dpr_action:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
       .dpr_action[data-unavailable]{cursor:default;opacity:.4}
       .dpr_action[data-unavailable]:hover{color:var(--dsw-alias-label-tertiary);background:0 0}
       .dpr_action:focus-visible{outline:calc(var(--dsw-focus-ring-width,2px)) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
-      .dpr_editor{width:min(calc(var(--dsh-chat-content-width,748px) * .702),92%);box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:12px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);text-align:left}
-      .dpr_textarea{width:100%;box-sizing:border-box;min-height:72px;max-height:320px;resize:vertical;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));padding:10px 12px}
+      .dpr_overlay{position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.36);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}
+      .dpr_modal{width:min(700px,100%);max-height:88vh;overflow:auto;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-lg);box-shadow:0 16px 48px rgba(0,0,0,.28);padding:18px 18px 16px;display:flex;flex-direction:column;gap:10px;text-align:left}
+      .dpr_title{margin:0;font-size:16px;line-height:24px;font-weight:600;color:var(--dsw-alias-label-primary)}
+      .dpr_desc{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .dpr_textarea{width:100%;box-sizing:border-box;min-height:104px;max-height:320px;resize:vertical;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));padding:10px 12px}
       .dpr_textarea:focus{outline:none;border-color:var(--dsw-alias-border-l3);box-shadow:0 0 0 1px var(--dsw-alias-state-business-primary)}
       .dpr_hint{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
       .dpr_scope{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
       .dpr_scopeWarn{color:var(--dsw-alias-state-warn-primary,var(--dsw-alias-label-primary))}
       .dpr_keys{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-caption)}
-      .dpr_error{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
-      .dpr_buttons{display:flex;justify-content:flex-end;align-items:center;gap:8px}
+      .dpr_error{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);white-space:pre-wrap;word-break:break-word}
+      .dpr_fileBox{margin-top:2px;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-layer-1));display:flex;flex-direction:column;gap:6px}
+      .dpr_fileCheck{display:flex;align-items:flex-start;gap:8px;font-size:13px;line-height:19px;color:var(--dsw-alias-label-primary);cursor:pointer}
+      .dpr_fileCheck[data-disabled]{cursor:default;color:var(--dsw-alias-label-tertiary)}
+      .dpr_fileCheck input{margin-top:2px;flex:none}
+      .dpr_fileStatus{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .dpr_buttons{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:2px}
       .dpr_btn{height:32px;padding:0 14px;border-radius:var(--dsw-radius-md);border:.5px solid var(--dsw-alias-border-l4);background:0 0;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer}
       .dpr_btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
       .dpr_btnPrimary{background:var(--dsw-alias-button-primary-fill);border-color:transparent;color:var(--dsw-alias-label-primary-foreground)}
@@ -145,7 +152,8 @@ window.__ModuleLoader__.load({
       .dpr_historyBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
       .dpr_historyBtn:disabled{opacity:.45;cursor:default}
       .dpr_historyError{color:var(--dsw-alias-state-error-primary)}
-      .dpr_fallbackBubble{max-width:min(calc(var(--dsh-chat-content-width,748px) * .702),82%);white-space:pre-wrap;word-break:break-word;color:var(--dsw-alias-label-primary);font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px))}
+      /* One edit entry per message: hide Turn Rewind's own DOM trigger while this plugin is enabled. Its host engine & routes stay available. */
+      button.dcl-rewind-trigger{display:none!important}
     `;
 
     // ── Icons (stroke = currentColor) ─────────────────────────────────────────
@@ -162,24 +170,14 @@ window.__ModuleLoader__.load({
       focusable: false,
     };
 
-    const IconCopy = () => h('svg', iconBase, [
-      h('rect', { key: 'a', x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.8 }),
-      h('path', { key: 'b', d: 'M10.5 5.5V4.3c0-1-.8-1.8-1.8-1.8H4.3c-1 0-1.8.8-1.8 1.8v4.4c0 1 .8 1.8 1.8 1.8h1.2' }),
-    ]);
-
-    const IconCheck = () => h('svg', iconBase, [
-      h('path', { key: 'a', d: 'M3.2 8.6l3 3 6.6-7' }),
-    ]);
-
     const IconPencil = () => h('svg', iconBase, [
       h('path', { key: 'a', d: 'M11.1 2.6a1.7 1.7 0 0 1 2.4 2.4l-7.6 7.6-3.2.8.8-3.2z' }),
       h('path', { key: 'b', d: 'M9.9 3.8l2.3 2.3' }),
     ]);
 
-    // ── Content helpers (mirror the shipped user row) ─────────────────────────
+    // ── Content helpers ───────────────────────────────────────────────────────
     /**
-     * Split durable prompt blocks into the three shapes the user-content Factory
-     * consumes. Kept byte-compatible with the shipped splitter.
+     * Split durable prompt blocks into text, attachments and other blocks.
      * @param {unknown} content durable message content blocks.
      * @returns {{text: string, attachments: unknown[], rest: unknown[]}}
      */
@@ -196,47 +194,6 @@ window.__ModuleLoader__.load({
         else rest.push(block);
       }
       return { text: texts.join(''), attachments, rest };
-    }
-
-    function pad2(value) {
-      return value < 10 ? '0' + value : String(value);
-    }
-
-    /** 24-hour clock, with the date when the message is not from today. */
-    function formatClock(ms) {
-      if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
-      const d = new Date(ms);
-      const now = new Date();
-      const clock = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-      if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return clock;
-      const date = d.getFullYear() === now.getFullYear() ? d.getMonth() + 1 + '/' + d.getDate() : d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
-      return date + ' ' + clock;
-    }
-
-    /** Copy text through the clipboard API, falling back to a hidden textarea. */
-    async function copyText(text) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          await navigator.clipboard.writeText(text);
-          return true;
-        }
-      } catch {
-        // fall through to the selection fallback
-      }
-      try {
-        const area = document.createElement('textarea');
-        area.value = text;
-        area.setAttribute('readonly', '');
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.appendChild(area);
-        area.select();
-        const ok = document.execCommand('copy');
-        area.remove();
-        return ok;
-      } catch {
-        return false;
-      }
     }
 
     /** Call one Host route, folding transport and HTTP failures into `{ error }`. */
@@ -259,6 +216,25 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Read a Turn Rewind JSON response, folding HTTP errors into `{ error, code }`. */
+    async function rewindJson(path, init) {
+      try {
+        const response = await fetch(path, init);
+        const text = await response.text();
+        let body;
+        try { body = text === '' ? undefined : JSON.parse(text); } catch { body = undefined; }
+        if (!response.ok) {
+          const raw = body && typeof body.error === 'string' ? body.error : 'HTTP ' + String(response.status);
+          const code = body && typeof body.code === 'string' ? body.code : '';
+          return { error: raw.replace(/^\[[A-Z_]+\]\s*/, ''), raw, code };
+        }
+        if (body === null || typeof body !== 'object') return { error: 'invalid response' };
+        return body;
+      } catch (error) {
+        return { error: (error && error.message) || String(error) };
+      }
+    }
+
     /** Resolve the workspace navigation service lazily: it may activate after us. */
     function workspaceService(ctx) {
       try {
@@ -271,6 +247,15 @@ window.__ModuleLoader__.load({
       } catch {
         return undefined;
       }
+    }
+
+    /** Find the durable user node currently projected for a message id. */
+    function findUserNode(snapshot, messageId) {
+      if (!snapshot || !snapshot.nodes || typeof snapshot.nodes.values !== 'function') return undefined;
+      for (const node of snapshot.nodes.values()) {
+        if (node && node.kind === 'user' && node.data && node.data.messageId === messageId) return node;
+      }
+      return undefined;
     }
 
     /**
@@ -293,54 +278,74 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.locale.register(NS, 'en', EN), 'dsh-prompt-rewrite: en dictionary');
 
       /**
-       * Replacement renderer for the durable `user` Chat node.
-       * @param {any} props owner currency (node, loadImage, renderFactorySlot,
-       *   t) plus standard Session props.
+       * Pencil action for `conversation.chat.user-actions` plus its editor modal.
+       * @param {any} props owner currency (`messageId`) plus standard Session props.
        */
-      function PromptRow(props) {
-        const node = props.node;
-        const data = (node && node.data) || {};
+      function EditAction(props) {
+        const messageId = props.messageId;
         const sessionId = props.sessionId;
         const tr = typeof props.t === 'function' ? props.t : bound;
-
-        const [editing, setEditing] = useState(false);
-        const [draft, setDraft] = useState('');
-        const [busy, setBusy] = useState(false);
-        const [error, setError] = useState('');
-        const [copied, setCopied] = useState(false);
-        const [confirmArmed, setConfirmArmed] = useState(false);
-        const areaRef = useRef(null);
-        const copyTimer = useRef(null);
-
-        // Running state decides editability: a Turn in flight must settle first.
+        const useChatHook = props.useChat;
         const useSessionHook = props.useSession;
+        const useSessionsHook = props.useSessions;
+
+        // Primitive selectors keep the external-store reads identity-stable.
+        const seq = typeof useChatHook === 'function'
+          ? useChatHook(snapshot => {
+            const node = findUserNode(snapshot, messageId);
+            return node && typeof node.data.seq === 'number' ? node.data.seq : undefined;
+          })
+          : undefined;
+        const text = typeof useChatHook === 'function'
+          ? (useChatHook(snapshot => {
+            const node = findUserNode(snapshot, messageId);
+            return node ? contentParts(node.data.content).text : '';
+          }) ?? '')
+          : '';
+        const time = typeof useChatHook === 'function'
+          ? (useChatHook(snapshot => {
+            const node = findUserNode(snapshot, messageId);
+            return node && typeof node.data.time === 'number' ? node.data.time : 0;
+          }) ?? 0)
+          : 0;
+        const attachmentCount = typeof useChatHook === 'function'
+          ? (useChatHook(snapshot => {
+            const node = findUserNode(snapshot, messageId);
+            return node ? contentParts(node.data.content).attachments.length : 0;
+          }) ?? 0)
+          : 0;
+
         const running = typeof useSessionHook === 'function'
           ? useSessionHook(snapshot => snapshot !== undefined && snapshot.running === true) === true
           : false;
+        const title = typeof useSessionsHook === 'function'
+          ? (useSessionsHook(snapshot => {
+            const row = snapshot && snapshot.byId ? snapshot.byId[sessionId] : undefined;
+            return row && typeof row.title === 'string' && row.title !== '' ? row.title : '';
+          }) ?? '')
+          : '';
 
-        useEffect(() => () => {
-          if (copyTimer.current !== null) clearTimeout(copyTimer.current);
-        }, []);
+        const [open, setOpen] = useState(false);
+        const [draft, setDraft] = useState('');
+        const [busy, setBusy] = useState(false);
+        const [phase, setPhase] = useState('');
+        const [error, setError] = useState('');
+        const [confirmArmed, setConfirmArmed] = useState(false);
+        const [fileCheck, setFileCheck] = useState({ status: 'idle' });
+        const [restoreFiles, setRestoreFiles] = useState(false);
+        const areaRef = useRef(null);
 
-        const content = Array.isArray(data.content) ? data.content : [];
-        const parts = useMemo(() => contentParts(content), [content]);
-        const text = parts.text;
-        const seq = typeof data.seq === 'number' ? data.seq : undefined;
         const rewritable = typeof seq === 'number' && seq > 0;
         const canEdit = rewritable && !running;
         const reason = !rewritable ? tr('editFirst') : running ? tr('editRunning') : '';
 
-        // How many later instructions a rewind would replace. The selector stays
-        // cheap while the editor is closed, so each row costs one stored value.
-        const useChatHook = props.useChat;
+        // Count later instructions only while the editor is open.
         const laterInstructions = typeof useChatHook === 'function'
           ? (useChatHook(snapshot => {
-            if (!editing || typeof seq !== 'number' || snapshot === undefined || snapshot === null) return 0;
-            const nodes = snapshot.nodes;
-            if (!nodes || typeof nodes.values !== 'function') return 0;
+            if (!open || typeof seq !== 'number' || !snapshot || !snapshot.nodes || typeof snapshot.nodes.values !== 'function') return 0;
             let count = 0;
-            for (const candidate of nodes.values()) {
-              if (candidate === undefined || (candidate.kind !== 'user' && candidate.kind !== 'steering')) continue;
+            for (const candidate of snapshot.nodes.values()) {
+              if (!candidate || (candidate.kind !== 'user' && candidate.kind !== 'steering')) continue;
               const nodeSeq = candidate.data && typeof candidate.data.seq === 'number' ? candidate.data.seq : undefined;
               if (nodeSeq !== undefined && nodeSeq > seq) count += 1;
             }
@@ -348,59 +353,69 @@ window.__ModuleLoader__.load({
           }) ?? 0)
           : 0;
 
-        const prepared = useMemo(() => ({
-          text: parts.text,
-          attachments: parts.attachments,
-          extraBlocks: parts.rest,
-          ...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels }),
-        }), [parts, data.referenceLabels]);
-
-        const facts = useMemo(() => ({
-          ...(data.referenceLabels === undefined ? {} : { sessionLabels: data.referenceLabels }),
-          ...(data.skillNames === undefined ? {} : { skillNames: data.skillNames }),
-        }), [data.referenceLabels, data.skillNames]);
-
-        const contentNode = typeof props.renderFactorySlot === 'function'
-          ? props.renderFactorySlot('conversation.chat.user.content', {
-            content: prepared,
-            loadImage: props.loadImage,
-            facts,
-            interactive: true,
-          })
-          : h('div', { className: 'dpr_fallbackBubble' }, parts.text);
-
-        const onCopy = useCallback(() => {
-          copyText(text).then(ok => {
-            if (!ok) return;
-            setCopied(true);
-            if (copyTimer.current !== null) clearTimeout(copyTimer.current);
-            copyTimer.current = setTimeout(() => setCopied(false), 1500);
-          });
-        }, [text]);
-
         const beginEdit = useCallback(() => {
           if (!canEdit) return;
           setDraft(text);
           setError('');
+          setPhase('');
           setConfirmArmed(false);
-          setEditing(true);
+          setFileCheck({ status: 'checking' });
+          setRestoreFiles(false);
+          setOpen(true);
         }, [canEdit, text]);
 
-        const cancelEdit = useCallback(() => {
+        const closeEditor = useCallback(() => {
           if (busy) return;
-          setEditing(false);
+          setOpen(false);
           setError('');
           setConfirmArmed(false);
+          setFileCheck({ status: 'idle' });
         }, [busy]);
 
+        // Autofocus the textarea when the modal opens.
         useEffect(() => {
-          if (!editing) return;
+          if (!open) return;
           const area = areaRef.current;
           if (!area) return;
           area.focus();
           const end = area.value.length;
-          area.setSelectionRange(end, end);
-        }, [editing]);
+          try { area.setSelectionRange(end, end); } catch { /* ignore */ }
+        }, [open]);
+
+        // Background file-checkpoint preview: never blocks opening/typing, and
+        // only requests a restore plan when the user actually opens the editor.
+        useEffect(() => {
+          if (!open || typeof seq !== 'number' || typeof sessionId !== 'string') return undefined;
+          let aborted = false;
+          setFileCheck({ status: 'checking' });
+          setRestoreFiles(false);
+          (async () => {
+            const preview = await rewindJson('/turn-rewind?sessionId=' + encodeURIComponent(sessionId) + '&messageSeq=' + String(seq), { cache: 'no-store' });
+            if (aborted) return;
+            if (preview && preview.error !== undefined) {
+              setFileCheck({ status: 'unavailable', reason: preview.error });
+              return;
+            }
+            if (preview.status === 'ready') {
+              const blocked = (Array.isArray(preview.activeSessionIds) && preview.activeSessionIds.length > 0) || preview.operationChanged === true;
+              if (preview.totalChanges === 0) {
+                setFileCheck({ status: 'none' });
+              } else if (blocked) {
+                setFileCheck({ status: 'blocked' });
+              } else if (typeof preview.planId === 'string' && typeof preview.confirmation === 'string') {
+                setFileCheck({ status: 'ready', preview });
+                setRestoreFiles(true);
+              } else {
+                setFileCheck({ status: 'blocked' });
+              }
+              return;
+            }
+            setFileCheck({ status: 'unavailable', reason: preview.reason || preview.status || 'checkpoint unavailable' });
+          })().catch(cause => {
+            if (!aborted) setFileCheck({ status: 'unavailable', reason: (cause && cause.message) || String(cause) });
+          });
+          return () => { aborted = true; };
+        }, [open, seq, sessionId]);
 
         const save = useCallback(async () => {
           if (busy || !canEdit || typeof sessionId !== 'string') return;
@@ -409,41 +424,54 @@ window.__ModuleLoader__.load({
             setError(tr('empty'));
             return;
           }
+          const filePreview = restoreFiles && fileCheck.status === 'ready' ? fileCheck.preview : null;
           setBusy(true);
           setError('');
+          setPhase(filePreview ? 'restoring' : 'saving');
           const uiWorkspace = workspaceService(ctx);
           let childId;
           let handedOver = false;
+          let filesRestored = false;
           try {
-            // DSH session logs are append-only: the closest supported operation to
-            // an in-place rewind is a fork at the prefix before the edited message.
-            // To make it feel in place, the replacement takes the same title where
-            // the title generator allows it, and the replaced conversation is
-            // archived instead of left beside it.
-            childId = await sessions.fork({ sessionId, atSeq: seq - 1 });
-            await sessions.using(childId, { source: 'prompt-rewrite' }, async () => {
-              const scoped = sessions.scope(childId);
+            if (filePreview !== null) {
+              const restored = await rewindJson('/turn-rewind', {
+                method: 'POST',
+                headers: { accept: 'application/json', 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  mode: 'both',
+                  sessionId,
+                  messageSeq: seq,
+                  checkpointId: filePreview.checkpointId,
+                  planId: filePreview.planId,
+                  confirmation: filePreview.confirmation,
+                }),
+              });
+              if (restored === null || typeof restored !== 'object' || restored.error !== undefined || typeof restored.sessionId !== 'string') {
+                throw new Error('文件恢复失败：' + ((restored && restored.error) || 'unknown error'));
+              }
+              childId = restored.sessionId;
+              filesRestored = true;
+            } else {
+              // DSH session logs are append-only: fork at the prefix before the message.
+              childId = await sessions.fork({ sessionId, atSeq: seq - 1 });
+            }
+            await sessions.using(childId, { source: 'controllerOperation' }, async reference => {
+              const scoped = reference.binding.ctx;
               const conversation = scoped && typeof scoped.get === 'function' ? scoped.get('conversation') : undefined;
               if (!conversation || typeof conversation.send !== 'function') {
                 throw new Error('conversation service unavailable in the forked session');
               }
               await conversation.send(next);
-            });
-            // Best effort: the title generator may retitle the replacement from the
-            // edited prompt, which still reads as one conversation.
-            try {
-              const row = sessions.list && typeof sessions.list.getSnapshot === 'function'
-                ? sessions.list.getSnapshot().byId[sessionId]
-                : undefined;
-              const title = row && (typeof row.title === 'string' && row.title !== '' ? row.title : row.displayTitle);
-              if (typeof title === 'string' && title !== '' && typeof sessions.rename === 'function') {
-                await sessions.rename(childId, title);
+              if (typeof title === 'string' && title !== '') {
+                try {
+                  const renamed = await reference.binding.session.rename(title);
+                  if (renamed && renamed.ok === false) console.warn('[dsh-prompt-rewrite] could not keep the conversation title', renamed.error);
+                } catch (cause) {
+                  console.warn('[dsh-prompt-rewrite] could not keep the conversation title', cause);
+                }
               }
-            } catch (error) {
-              console.warn('[dsh-prompt-rewrite] could not keep the conversation title', error);
-            }
-            // Remember which conversation this one replaced, so the replacement
-            // can offer 「还原上一版」/「重做」 through the Host chain store.
+            });
+            // Remember which conversation this one replaced (for the history bar).
             try {
               const recorded = await hostJson('/record', {
                 method: 'POST',
@@ -451,132 +479,163 @@ window.__ModuleLoader__.load({
                 body: JSON.stringify({ from: sessionId, to: childId, seq }),
               });
               if (recorded && recorded.error) console.warn('[dsh-prompt-rewrite] could not record the rewrite', recorded.error);
-            } catch (error) {
-              console.warn('[dsh-prompt-rewrite] could not record the rewrite', error);
+            } catch (cause) {
+              console.warn('[dsh-prompt-rewrite] could not record the rewrite', cause);
             }
-            setEditing(false);
+            handedOver = true;
+            setOpen(false);
             setDraft('');
             setConfirmArmed(false);
-            handedOver = true;
             try {
               if (uiWorkspace && typeof uiWorkspace.openSession === 'function') uiWorkspace.openSession(childId);
-            } catch (error) {
-              console.warn('[dsh-prompt-rewrite] could not open the replacement conversation', error);
+            } catch (cause) {
+              console.warn('[dsh-prompt-rewrite] could not open the replacement conversation', cause);
             }
             // Retire the replaced conversation so no second branch sits in the list.
             try {
               if (uiWorkspace && typeof uiWorkspace.archiveSession === 'function') {
                 await uiWorkspace.archiveSession(sessionId, { stopActivity: true });
               }
-            } catch (error) {
-              console.warn('[dsh-prompt-rewrite] could not archive the replaced conversation', error);
+            } catch (cause) {
+              console.warn('[dsh-prompt-rewrite] could not archive the replaced conversation', cause);
             }
           } catch (cause) {
             const message = cause && cause.message ? cause.message : String(cause);
-            setError(tr('saveFailed', { message }));
-            // A fork that never received the rewritten prompt is a dead branch:
-            // retire it so a failed attempt leaves the conversation list unchanged.
+            setError(tr(filesRestored ? 'saveFailedAfterRestore' : 'saveFailed', { message }));
+            // A fork that never received the rewritten prompt is a dead branch.
             if (!handedOver && typeof childId === 'string' && uiWorkspace && typeof uiWorkspace.archiveSession === 'function') {
               try { await uiWorkspace.archiveSession(childId, { stopActivity: true }); } catch { /* best effort */ }
             }
           } finally {
             setBusy(false);
+            setPhase('');
           }
-        }, [busy, canEdit, draft, sessionId, seq, sessions, ctx, tr]);
+        }, [busy, canEdit, draft, sessionId, seq, sessions, ctx, tr, restoreFiles, fileCheck, title]);
 
         const onKeyDown = useCallback(event => {
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
-            cancelEdit();
+            closeEditor();
             return;
           }
           if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             event.stopPropagation();
-            void save();
+            if (draft.trim() !== '' && draft !== text && !(laterInstructions > 0 && !confirmArmed)) void save();
+            else if (laterInstructions > 0 && !confirmArmed) setConfirmArmed(true);
           }
-        }, [cancelEdit, save]);
+        }, [closeEditor, save, draft, text, laterInstructions, confirmArmed]);
 
-        const actions = h('div', { className: 'dpr_actions' }, [
-          h('span', { key: 'time', className: 'dpr_time' }, formatClock(data.time)),
-          h('button', {
-            key: 'copy',
-            type: 'button',
-            className: 'dpr_action',
-            title: copied ? tr('copied') : tr('copy'),
-            'aria-label': copied ? tr('copied') : tr('copy'),
-            onClick: onCopy,
-          }, copied ? h(IconCheck) : h(IconCopy)),
-          h('button', {
-            key: 'edit',
-            type: 'button',
-            className: 'dpr_action',
-            title: canEdit ? tr('edit') : reason,
-            'aria-label': tr('edit'),
-            'aria-disabled': canEdit ? undefined : true,
-            'data-unavailable': canEdit ? undefined : true,
-            onClick: beginEdit,
-          }, h(IconPencil)),
-        ]);
+        // Keep the standard action-row look: a single icon button.
+        const trigger = h('button', {
+          key: 'edit',
+          type: 'button',
+          className: 'dpr_action',
+          title: canEdit ? tr('edit') : reason,
+          'aria-label': tr('edit'),
+          'aria-disabled': canEdit ? undefined : true,
+          'data-unavailable': canEdit ? undefined : true,
+          onClick: beginEdit,
+        }, h(IconPencil));
 
-        const editor = h('div', { className: 'dpr_editor', role: 'group', 'aria-label': tr('edit') }, [
-          h('textarea', {
-            key: 'area',
-            ref: areaRef,
-            className: 'dpr_textarea',
-            value: draft,
-            rows: Math.min(10, Math.max(3, draft.split('\n').length)),
-            spellCheck: false,
-            'aria-label': tr('edit'),
-            onChange: event => {
-              setDraft(event.target.value);
-              setConfirmArmed(false);
-              if (error !== '') setError('');
+        let modal = null;
+        if (open) {
+          let fileBlock = null;
+          if (fileCheck.status === 'checking') {
+            fileBlock = h('p', { className: 'dpr_fileStatus' }, tr('fileChecking'));
+          } else if (fileCheck.status === 'ready') {
+            const n = fileCheck.preview.totalChanges;
+            fileBlock = h('label', { className: 'dpr_fileCheck' }, [
+              h('input', {
+                key: 'cb',
+                type: 'checkbox',
+                checked: restoreFiles,
+                disabled: busy,
+                onChange: event => setRestoreFiles(event.target.checked),
+              }),
+              h('span', { key: 'label' }, [
+                h('div', { key: 't' }, tr('fileAvailable', { n })),
+                h('div', { key: 'h', className: 'dpr_fileStatus', style: { marginTop: '2px' } }, tr('fileAvailableHint')),
+              ]),
+            ]);
+          } else if (fileCheck.status === 'none') {
+            fileBlock = h('p', { className: 'dpr_fileStatus' }, tr('fileNone'));
+          } else if (fileCheck.status === 'blocked') {
+            fileBlock = h('p', { className: 'dpr_fileStatus' }, tr('fileBlocked'));
+          } else if (fileCheck.status === 'unavailable') {
+            fileBlock = h('p', { className: 'dpr_fileStatus' }, tr('fileUnavailable'));
+          }
+
+          modal = createPortal(h('div', {
+            className: 'dpr_overlay',
+            onMouseDown: event => {
+              if (event.target === event.currentTarget) closeEditor();
             },
+          }, h('div', {
+            className: 'dpr_modal',
+            role: 'dialog',
+            'aria-modal': true,
+            'aria-label': tr('dialogTitle'),
             onKeyDown,
-          }),
-          parts.attachments.length > 0
-            ? h('p', { key: 'attachments', className: 'dpr_hint' }, tr('attachmentsHint'))
-            : null,
-          laterInstructions > 0
-            ? h('p', { key: 'scope', className: 'dpr_scope dpr_scopeWarn' }, tr('scopeReplace', { n: laterInstructions }) + ' ' + tr('scopeReplaceHint'))
-            : h('p', { key: 'scope', className: 'dpr_scope' }, tr('scopeKeep')),
-          h('p', { key: 'hint', className: 'dpr_hint' }, tr('hint')),
-          h('p', { key: 'keys', className: 'dpr_keys' }, tr('keys')),
-          error !== '' ? h('p', { key: 'error', className: 'dpr_error', role: 'alert' }, error) : null,
-          h('div', { key: 'buttons', className: 'dpr_buttons' }, [
-            h('button', {
-              key: 'cancel',
-              type: 'button',
-              className: 'dpr_btn',
+          }, [
+            h('h2', { key: 'title', className: 'dpr_title' }, tr('dialogTitle')),
+            h('p', { key: 'desc', className: 'dpr_desc' }, tr('dialogDesc')),
+            h('textarea', {
+              key: 'area',
+              ref: areaRef,
+              className: 'dpr_textarea',
+              value: draft,
+              rows: Math.min(10, Math.max(4, draft.split('\n').length)),
+              spellCheck: false,
+              'aria-label': tr('edit'),
               disabled: busy,
-              onClick: cancelEdit,
-            }, tr('cancel')),
-            h('button', {
-              key: 'save',
-              type: 'button',
-              className: 'dpr_btn dpr_btnPrimary',
-              disabled: busy || draft.trim() === '' || draft === text,
-              onClick: () => {
-                // Replacing later instructions is not undoable from the editor, so
-                // older edits ask for a second click; the latest one does not.
-                if (laterInstructions > 0 && !confirmArmed) {
-                  setConfirmArmed(true);
-                  return;
-                }
-                void save();
+              onChange: event => {
+                setDraft(event.target.value);
+                setConfirmArmed(false);
+                if (error !== '') setError('');
               },
-            }, busy ? tr('saving') : (laterInstructions > 0 && confirmArmed ? tr('confirmReplace') : tr('save'))),
-          ]),
-        ]);
+            }),
+            attachmentCount > 0
+              ? h('p', { key: 'attachments', className: 'dpr_hint' }, tr('attachmentsHint'))
+              : null,
+            laterInstructions > 0
+              ? h('p', { key: 'scope', className: 'dpr_scope dpr_scopeWarn' }, tr('scopeReplace', { n: laterInstructions }) + ' ' + tr('scopeReplaceHint'))
+              : h('p', { key: 'scope', className: 'dpr_scope' }, tr('scopeKeep')),
+            h('p', { key: 'hint', className: 'dpr_hint' }, tr('hint')),
+            h('div', { key: 'files', className: 'dpr_fileBox' }, [
+              h('div', { key: 'fs', className: 'dpr_scope' }, tr('fileSection')),
+              fileBlock,
+            ]),
+            h('p', { key: 'keys', className: 'dpr_keys' }, tr('keys')),
+            error !== '' ? h('p', { key: 'error', className: 'dpr_error', role: 'alert' }, error) : null,
+            h('div', { key: 'buttons', className: 'dpr_buttons' }, [
+              h('button', {
+                key: 'cancel',
+                type: 'button',
+                className: 'dpr_btn',
+                disabled: busy,
+                onClick: closeEditor,
+              }, tr('cancel')),
+              h('button', {
+                key: 'save',
+                type: 'button',
+                className: 'dpr_btn dpr_btnPrimary',
+                disabled: busy || draft.trim() === '' || draft === text,
+                onClick: () => {
+                  // Replacing later instructions asks for a second click; the latest edit does not.
+                  if (laterInstructions > 0 && !confirmArmed) {
+                    setConfirmArmed(true);
+                    return;
+                  }
+                  void save();
+                },
+              }, busy ? tr(fileCheck.status === 'ready' && restoreFiles ? 'restoring' : 'saving') : (laterInstructions > 0 && confirmArmed ? tr('confirmReplace') : tr('save'))),
+            ]),
+          ])), document.body);
+        }
 
-        return h('div', { className: 'dpr_row' }, editing
-          ? [h(React.Fragment, { key: 'editor' }, editor)]
-          : [
-            h(React.Fragment, { key: 'content' }, contentNode),
-            h(React.Fragment, { key: 'actions' }, actions),
-          ]);
+        return h(React.Fragment, null, trigger, modal);
       }
 
       /**
@@ -662,16 +721,15 @@ window.__ModuleLoader__.load({
         locale: NS,
       }, RestoreBar));
 
-      // A keyed slot refuses a duplicate key at the same priority; shadow the
-      // shipped occupant (priority 0) explicitly — the lowest priority renders.
-      ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-        name: 'conversation.chat.node',
-        key: 'user',
-        priority: -100,
+      // DSH 0.3.0 exposes an official list slot on every durable user message.
+      ctx.slots.inject('conversation.chat.user-actions', () => ctx.slots.register({
+        name: 'conversation.chat.user-actions',
+        id: 'prompt-rewrite-edit',
+        order: 10,
         locale: NS,
-      }, PromptRow));
+      }, EditAction));
 
-      exports.__test = { contentParts, formatClock, ZH, EN };
+      exports.__test = { contentParts, ZH, EN };
     }
 
     exports.inject = ['slots', 'locale', 'sessions', 'uiWorkspace'];

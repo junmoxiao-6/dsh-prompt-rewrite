@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 — 2026-12-23
+
+- **适配 DSH 0.3.0-rc.4 / 0.3.0**：不再遮蔽 `conversation.chat.node` 的 `user` 渲染器，改用官方
+  `conversation.chat.user-actions` 动作插槽注册 ✏️；保存链路改用 `sessions.using()` +
+  `reference.binding.ctx.get('conversation').send()` 与 `reference.binding.session.rename()`。
+- **编辑框改为弹窗**：点击立即打开，预填原文并自动聚焦；后台再查询文件检查点，不挡打字。
+- **融合 Turn Rewind 的文件回退思路**：若 `@anionex/dsh-turn-rewind` 的 `/turn-rewind` 检查点可用，
+  编辑框出现「同时把项目文件恢复到这条消息之前（N 个文件）」（默认勾选）；保存时先经
+  `POST /turn-rewind`（`mode:'both'`）恢复文件并保存救援快照，再把新指令发进新会话。
+- **优雅降级**：未装/未启用 Turn Rewind、旧消息没有检查点、其他会话正在占用项目目录时，
+  提示「只改写指令并重跑」，不会阻塞编辑。
+- 启用本插件时隐藏 Turn Rewind 自己注入的 DOM 回退按钮，每条消息只保留一个 ✏️ 入口。
+- 保留版本还原条（`/api/prompt-rewrite/*` 与 `conversation.input.dock`）。
+
 ## 0.2.0 — 2026-11-28
 
 - **还原 / 重做版本**：改写后，输入框上方出现版本条（`版本 2/2`），可一键「还原上一版」，

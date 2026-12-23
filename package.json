@@ -1,7 +1,7 @@
 {
   "name": "dsh-prompt-rewrite",
-  "version": "0.2.0",
-  "description": "Edit sent instructions in DeepSeek Harness, rerun the task in place, and restore previous versions. 在 DeepSeek Harness 里改写已发送指令、原地重开任务，并可还原历史版本。",
+  "version": "0.3.0",
+  "description": "Edit sent instructions in DeepSeek Harness, optionally restore the project files to before that turn, rerun the task, and restore previous versions. 在 DeepSeek Harness 里改写已发送指令，可选把项目文件一并回退到发送前，再重开任务，并可还原历史版本。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -38,6 +38,8 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]

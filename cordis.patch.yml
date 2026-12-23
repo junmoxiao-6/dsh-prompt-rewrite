@@ -1,7 +1,7 @@
 # Bundle layer for dsh-prompt-rewrite.
-# The Host half is an empty shell: the whole feature lives in the Client bundle
-# (`client.js`), which replaces the durable "user" Chat node renderer and adds
-# an edit action. Keep this row so the package is composable and can be toggled.
+# The Host half only serves the version-chain routes; the UI lives in the Client
+# bundle, which adds a pencil to the official `conversation.chat.user-actions`
+# slot and optionally restores project files through Turn Rewind's change ledger.
 - insert:
     - id: prompt-rewrite
       name: 'dsh-prompt-rewrite'
