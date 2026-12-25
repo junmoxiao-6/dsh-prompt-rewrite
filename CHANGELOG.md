@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 — 2026-12-25
+
+- **修复「重启会话」后模型变回默认/官方模型**：`保存并重跑` 现在会读取原会话当前的
+  `modelSelection` 投影（`pending` 优先，其次 `lastUsed`，含 `reasoningEffort`），
+  在 fork（或 Turn Rewind 文件回退创建子会话）之后、发送新指令之前，通过
+  `remote.session.selectModel` 写进新会话；这样即使模型切换事件发生在被改消息之后，
+  或全局默认模型已经不同，新会话仍沿用原会话的模型与思考强度。
+- 若设置模型失败，会明确报错并取消本次重跑（不会悄悄用默认/官方模型跑掉对话）。
+- 依赖新增 `remote` / `remote.session` 客户端服务。
+
 ## 0.3.0 — 2026-12-23
 
 - **适配 DSH 0.3.0-rc.4 / 0.3.0**：不再遮蔽 `conversation.chat.node` 的 `user` 渲染器，改用官方

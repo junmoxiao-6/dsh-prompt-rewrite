@@ -288,6 +288,7 @@ window.__ModuleLoader__.load({
         const useChatHook = props.useChat;
         const useSessionHook = props.useSession;
         const useSessionsHook = props.useSessions;
+        const useProjectionHook = props.useProjection;
 
         // Primitive selectors keep the external-store reads identity-stable.
         const seq = typeof useChatHook === 'function'
@@ -324,6 +325,24 @@ window.__ModuleLoader__.load({
             return row && typeof row.title === 'string' && row.title !== '' ? row.title : '';
           }) ?? '')
           : '';
+        // Effective model of the source session (latest pending choice wins).
+        // Captured here so the replacement session can explicitly inherit it:
+        // host fork() only copies events up to the cut and seeds agentOptions
+        // from the global default, so a selection recorded after the edited
+        // message (or a changed default) would otherwise be lost.
+        const sourceModelProjection = typeof useProjectionHook === 'function' ? useProjectionHook('modelSelection') : undefined;
+        const sourceModel = (() => {
+          if (!sourceModelProjection || typeof sourceModelProjection !== 'object') return null;
+          const candidate = sourceModelProjection.next && typeof sourceModelProjection.next === 'object'
+            ? sourceModelProjection.next
+            : (sourceModelProjection.lastUsed && typeof sourceModelProjection.lastUsed === 'object' ? sourceModelProjection.lastUsed : null);
+          if (!candidate || typeof candidate.provider !== 'string' || candidate.provider === '' || typeof candidate.model !== 'string' || candidate.model === '') return null;
+          return {
+            provider: candidate.provider,
+            model: candidate.model,
+            ...(typeof candidate.reasoningEffort === 'string' && candidate.reasoningEffort !== '' ? { reasoningEffort: candidate.reasoningEffort } : {}),
+          };
+        })();
 
         const [open, setOpen] = useState(false);
         const [draft, setDraft] = useState('');
@@ -455,6 +474,31 @@ window.__ModuleLoader__.load({
               // DSH session logs are append-only: fork at the prefix before the message.
               childId = await sessions.fork({ sessionId, atSeq: seq - 1 });
             }
+            // Carry the source session's current model selection into the new
+            // session. Do this after fork/rewind and before the prompt is sent,
+            // so the rerun uses the same provider/model/effort as the conversation
+            // the user was looking at, not the global default.
+            if (sourceModel !== null) {
+              const remote = (() => {
+                try { return ctx.remote; } catch { return undefined; }
+              })() || (typeof ctx.get === 'function' ? ctx.get('remote') : undefined);
+              const selectModel = remote && remote.session && typeof remote.session.selectModel === 'function' ? remote.session.selectModel : undefined;
+              if (typeof selectModel !== 'function') {
+                throw new Error('当前客户端缺少 remote.session.selectModel，无法继承原会话的模型；已取消重跑');
+              }
+              const selected = await selectModel.call(remote.session, {
+                sessionId: childId,
+                provider: sourceModel.provider,
+                model: sourceModel.model,
+                ...(sourceModel.reasoningEffort === undefined ? {} : { reasoningEffort: sourceModel.reasoningEffort }),
+              });
+              if (!selected || selected.ok !== true) {
+                const detail = selected && selected.error
+                  ? `${selected.error.code || 'model-select-failed'}: ${selected.error.message || ''}`.trim()
+                  : 'unknown error';
+                throw new Error(`无法让新会话继承原会话模型 ${sourceModel.provider}/${sourceModel.model}：${detail}`);
+              }
+            }
             await sessions.using(childId, { source: 'controllerOperation' }, async reference => {
               const scoped = reference.binding.ctx;
               const conversation = scoped && typeof scoped.get === 'function' ? scoped.get('conversation') : undefined;
@@ -510,7 +554,7 @@ window.__ModuleLoader__.load({
             setBusy(false);
             setPhase('');
           }
-        }, [busy, canEdit, draft, sessionId, seq, sessions, ctx, tr, restoreFiles, fileCheck, title]);
+        }, [busy, canEdit, draft, sessionId, seq, sessions, ctx, tr, restoreFiles, fileCheck, title, sourceModel]);
 
         const onKeyDown = useCallback(event => {
           if (event.key === 'Escape') {
@@ -732,7 +776,7 @@ window.__ModuleLoader__.load({
       exports.__test = { contentParts, ZH, EN };
     }
 
-    exports.inject = ['slots', 'locale', 'sessions', 'uiWorkspace'];
+    exports.inject = ['slots', 'locale', 'sessions', 'uiWorkspace', 'remote', 'remote.session'];
     exports.apply = apply;
     exports.name = 'dsh-prompt-rewrite';
     return module.exports;
